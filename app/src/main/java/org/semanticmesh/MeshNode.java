@@ -28,6 +28,7 @@ final class MeshNode {
     }
     interface Match { boolean test(Envelope e) throws Exception; }
 
+    private static final Set<String> RELAY_KINDS = new HashSet<>(List.of("text", "ack", "group"));
     final String identity;
     final ContactBook contacts;
     final GroupBook groups;
@@ -35,11 +36,24 @@ final class MeshNode {
     private final Store store;
     private final Links links;
     private final Events events;
+    private final NodeKeys nodeKeys;   // null => relay disabled (direct links only)
+    private final RelayRouter router;
 
     MeshNode(String identity, Store store, ContactBook contacts, GroupBook groups, MediaVault vault, Links links, Events events) {
-        this.identity = identity; this.store = store; this.contacts = contacts; this.groups = groups; this.vault = vault;
-        this.links = links; this.events = events;
+        this(identity, store, contacts, groups, vault, links, events, null, null);
     }
+    MeshNode(String identity, Store store, ContactBook contacts, GroupBook groups, MediaVault vault, Links links, Events events,
+             NodeKeys nodeKeys, RelayRouter router) {
+        this.identity = identity; this.store = store; this.contacts = contacts; this.groups = groups; this.vault = vault;
+        this.links = links; this.events = events; this.nodeKeys = nodeKeys; this.router = router;
+        if (router != null) {
+            router.sender = (data, peer) -> links.send(data, peer);
+            router.keys = id -> contacts.keys(id);
+        }
+    }
+    PeerKeys publicKeys() { return nodeKeys == null ? null : nodeKeys.publicKeys; }
+    /** Updates the set of directly-connected peers the relay router may forward through. */
+    void setConnectedPeers(Set<String> peers) { if (router != null) router.setPeers(peers, Envelope.now()); }
 
     ChatProfile me() throws Exception { return new ChatProfile(identity, contacts.username()); }
 
@@ -96,8 +110,16 @@ final class MeshNode {
 
     // Receiving ----------------------------------------------------------------------------------
     void receive(byte[] data, String peer) {
+        // A sealed relay frame or a key announcement, else a direct envelope.
+        if (router != null) {
+            try { relayed(SealedFrame.decode(data, Envelope.now()), peer); return; } catch (Exception ignored) {}
+        }
+        try { pinKeys(KeyAnnouncement.decode(data), peer); return; } catch (Exception ignored) {}
+        try { processEnvelope(Envelope.decode(data), peer); } catch (Exception ex) { events.status(message(ex)); }
+    }
+    /** `peer` is the authenticated author: the direct link, or the verified sender of a sealed frame. */
+    private void processEnvelope(Envelope e, String peer) {
         try {
-            Envelope e = Envelope.decode(data);
             if (!authorized(e, peer)) return;
             switch (e.kind()) {
                 case "group": {
@@ -213,8 +235,52 @@ final class MeshNode {
             MeshGroup group = groups.group(groupID);
             if (group == null || !group.contains(identity) || group.revision != out.groupRevision()) return;
             for (ChatProfile member : group.members)
-                if (!member.id.equals(identity) && contacts.profile(member.id) != null) links.send(out.addressedTo(member.id).encoded(), member.id);
-        } else if (out.to() != null && contacts.profile(out.to()) != null) links.send(out.encoded(), out.to());
+                if (!member.id.equals(identity) && contacts.profile(member.id) != null) deliver(out.addressedTo(member.id));
+        } else if (out.to() != null && contacts.profile(out.to()) != null) deliver(out);
+    }
+    /** Direct link when the recipient is connected; otherwise an end-to-end sealed frame any device can carry.
+     *  Media files still need a direct link. */
+    private void deliver(Envelope e) throws Exception {
+        String to = e.to();
+        if (to == null) return;
+        if (links.connected(to)) { links.send(e.encoded(), to); return; }
+        if (router == null || nodeKeys == null || !RELAY_KINDS.contains(e.kind())) return;
+        PeerKeys k = contacts.keys(to);
+        if (k == null) return;
+        long now = Envelope.now();
+        if (router.store.contains(SealedFrame.frameID(e.id(), to)) || acknowledged(e, to)) return;
+        try { router.originate(SealedFrame.seal(e, nodeKeys, k), now); }
+        catch (Exception ex) { events.status("Mesh relay: " + message(ex)); }
+    }
+    private boolean acknowledged(Envelope e, String peer) throws Exception {
+        if (e.kind().equals("ack")) return false;
+        String id = e.id();
+        return find(x -> x.kind().equals("ack") && id.equals(x.ackFor()) && x.sender().equals(peer)) != null;
+    }
+    boolean reachableViaMesh(String id) { return contacts.reachableViaMesh(id); }
+    private void relayed(SealedFrame frame, String peer) {
+        if (router == null || nodeKeys == null) return;
+        try {
+            RelayRouter.Outcome outcome = router.accept(frame, peer, Envelope.now());
+            if (outcome == RelayRouter.Outcome.FOR_ME) {
+                PeerKeys k = contacts.keys(frame.from);
+                if (k == null) { events.status("Dropped a relayed message from an unverified sender."); return; }
+                Envelope e = frame.open(nodeKeys, identity, k, Envelope.now());
+                if (!RELAY_KINDS.contains(e.kind())) return;
+                processEnvelope(e, frame.from);
+                if (e.kind().equals("text")) events.status("Received through the mesh (" + frame.hops + " hop" + (frame.hops == 1 ? "" : "s") + ").");
+            }
+            events.changed();
+        } catch (Exception ex) { events.status(message(ex)); }
+    }
+    private void pinKeys(KeyAnnouncement note, String peer) {
+        if (!note.id.equals(peer) || contacts.profile(peer) == null) return;
+        try {
+            if (contacts.pin(note.keys, peer)) {
+                events.status("Mesh keys saved for @" + contacts.displayName(peer) + "#" + note.keys.tag() + ". They can now be reached through other devices.");
+                sync();
+            }
+        } catch (Exception ex) { events.status(message(ex)); }
     }
     /** Re-sends live envelopes to connected people. Membership updates go first, and are renewed after they expire. */
     void sync() {
@@ -230,6 +296,12 @@ final class MeshNode {
             List<Envelope> active = store.active();
             for (Envelope e : active) if (e.kind().equals("group")) transmit(e);
             for (Envelope e : active) if (!e.kind().equals("group")) transmit(e);
+            // Re-announce our keys to connected contacts (they may not have pinned us yet) and flush the mesh.
+            if (nodeKeys != null) {
+                byte[] note = new KeyAnnouncement(identity, nodeKeys.publicKeys).encoded();
+                for (ChatProfile c : contacts.contacts()) if (links.connected(c.id)) links.send(note, c.id);
+            }
+            if (router != null) router.flush(Envelope.now());
             prune();
         } catch (Exception ex) { events.status(message(ex)); }
         events.changed();
