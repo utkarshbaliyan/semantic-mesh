@@ -59,6 +59,7 @@ final class Envelope {
         }
     }
 
+    static long now() { return System.currentTimeMillis(); }
     static String uuid(String value) throws Exception {
         if (value == null || !UUID_TEXT.matcher(value).matches()) throw new Exception("Invalid identifier");
         return value;
