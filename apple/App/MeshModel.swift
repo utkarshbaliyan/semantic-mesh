@@ -164,7 +164,7 @@ final class MeshModel: ObservableObject {
             username = book.username; usernameDraft = book.username; contacts = book.contacts
             engine.transmit = { [weak self] data, _ in self?.transmit(data) }
             engine.authorizeIncoming = { [weak self] e, peer in self?.authorized(e, from: peer) == true }
-            engine.received = { [weak self] _ in self?.refresh() }
+            engine.received = { [weak self] _ in self?.ackIndex = nil; self?.refresh() }
             engine.error = { [weak self] error in self?.status(error.localizedDescription) }
             router?.send = { [weak self] data, peer in guard let self else { return }; self.countRelayed(); self.transport?.send(data, to: peer) }
             router?.keysFor = { [weak self] id in self?.contactBook?.keys(for: id) }
@@ -274,14 +274,28 @@ final class MeshModel: ObservableObject {
     /// Media files still need a direct link.
     private func deliver(_ e: Envelope) {
         guard let to = e.to else { return }
-        if isConnected(to) { if let frame = try? e.encoded() { transport?.send(frame, to: to) }; return }
+        if isConnected(to) {
+            // Reliable links deliver once; resend only after a reconnect, never once acknowledged.
+            // Media is re-offered each sync so an interrupted file transfer retries.
+            guard !acknowledged(e, by: to), e.kind == "media" || directSent[to]?.contains(e.id) != true,
+                  let frame = try? e.encoded() else { return }
+            transport?.send(frame, to: to); directSent[to, default: []].insert(e.id); return
+        }
         guard Self.relayKinds.contains(e.kind), let keys = contactBook?.keys(for: to), let nodeKeys, let router,
               !router.store.contains(SealedFrame.frameID(inner: e.id, to: to)), !acknowledged(e, by: to) else { return }
         do { try router.originate(SealedFrame.seal(e, keys: nodeKeys, recipient: keys)) }
         catch { status("Mesh relay: \(error.localizedDescription)") }
     }
+    /// Envelope IDs sent over each currently connected direct link.
+    private var directSent: [String: Set<String>] = [:]
+    /// "ackFor|sender" for every stored receipt; rebuilt after any store insert.
+    private var ackIndex: Set<String>?
     private func acknowledged(_ e: Envelope, by peer: String) -> Bool {
-        e.kind != "ack" && engine?.store.active().contains { $0.kind == "ack" && $0.ackFor == e.id && $0.sender == peer } == true
+        guard e.kind != "ack", let engine else { return false }
+        if ackIndex == nil {
+            ackIndex = Set(engine.store.active().compactMap { ack in ack.kind == "ack" ? ack.ackFor.map { $0 + "|" + ack.sender } : nil })
+        }
+        return ackIndex?.contains(e.id + "|" + peer) == true
     }
     private func relayed(_ frame: SealedFrame, from peer: String) {
         guard let router, let nodeKeys else { return }
@@ -455,6 +469,8 @@ final class MeshModel: ObservableObject {
         transport.connectionChanged = { [weak self] peers in
             guard let self else { return }
             self.connected = peers
+            // Peers that dropped get unacknowledged messages again when they return.
+            let ids = Set(peers.map(\.id)); self.directSent = self.directSent.filter { ids.contains($0.key) }
             self.updateRouterPeers()
             self.sync()
         }

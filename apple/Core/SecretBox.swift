@@ -6,6 +6,7 @@ import Security
 /// group blobs) at rest with ChaCha20-Poly1305. The key lives in the Keychain
 /// (kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly). When the Keychain is unavailable — as on
 /// ad-hoc-signed Mac builds — it falls back to a key file excluded from backups, and reports which.
+/// An existing key is never replaced: losing it would make every stored message unreadable.
 public final class SecretBox {
     public enum Source: String { case keychain, file }
     public let source: Source
@@ -17,14 +18,26 @@ public final class SecretBox {
     public init(directory: URL, useKeychain: Bool = true) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let keyFile = directory.appendingPathComponent("db-key.bin")
-        if useKeychain, let existing = Self.keychainRead() {
+        guard useKeychain else { (key, source) = try Self.fileKey(keyFile); return }
+        switch Self.keychainRead() {
+        case .found(let existing):
             key = SymmetricKey(data: existing); source = .keychain
-        } else if useKeychain {
-            let fresh = SymmetricKey(size: .bits256)
-            if Self.keychainWrite(Data(fresh.rawBytes)) { key = fresh; source = .keychain }
-            else { (key, source) = try Self.fileKey(keyFile) }
-        } else {
+        case .failed:
+            // The item may exist but be unreadable right now (e.g. a rebuilt ad-hoc Mac app awaiting
+            // Keychain approval). Never create a replacement key over it.
+            guard FileManager.default.fileExists(atPath: keyFile.path) else { throw StorageKeyError.keychainUnavailable }
             (key, source) = try Self.fileKey(keyFile)
+        case .missing:
+            if FileManager.default.fileExists(atPath: keyFile.path) { (key, source) = try Self.fileKey(keyFile); return }
+            #if os(macOS)
+            // Ad-hoc Mac builds change code identity on every rebuild, which breaks Keychain access.
+            (key, source) = try Self.fileKey(keyFile)
+            #else
+            let fresh = SymmetricKey(size: .bits256)
+            if Self.keychainAdd(Data(fresh.rawBytes)) { key = fresh; source = .keychain }
+            else if case .found(let existing) = Self.keychainRead() { key = SymmetricKey(data: existing); source = .keychain }
+            else { (key, source) = try Self.fileKey(keyFile) }
+            #endif
         }
     }
 
@@ -48,7 +61,8 @@ public final class SecretBox {
     public func seal(_ data: Data) throws -> Data { try ChaChaPoly.seal(data, using: key).combined }
     public func open(_ data: Data) throws -> Data { try ChaChaPoly.open(ChaChaPoly.SealedBox(combined: data), using: key) }
 
-    private static func keychainRead() -> Data? {
+    private enum ReadResult { case found(Data), missing, failed }
+    private static func keychainRead() -> ReadResult {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -56,19 +70,27 @@ public final class SecretBox {
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne]
         var out: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess,
-              let data = out as? Data, data.count == 32 else { return nil }
-        return data
+        let status = SecItemCopyMatching(query as CFDictionary, &out)
+        if status == errSecItemNotFound { return .missing }
+        guard status == errSecSuccess, let data = out as? Data, data.count == 32 else { return .failed }
+        return .found(data)
     }
-    private static func keychainWrite(_ data: Data) -> Bool {
+    /// Adds only; never deletes an existing item.
+    private static func keychainAdd(_ data: Data) -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account,
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
-        SecItemDelete(query as CFDictionary)
         return SecItemAdd(query as CFDictionary, nil) == errSecSuccess
+    }
+}
+
+public enum StorageKeyError: Error, LocalizedError {
+    case keychainUnavailable
+    public var errorDescription: String? {
+        "Couldn't read the storage key from the Keychain. Allow access if macOS asks (Always Allow), then reopen the app. Nothing was deleted."
     }
 }
 
